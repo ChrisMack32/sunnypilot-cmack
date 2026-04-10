@@ -29,6 +29,9 @@ function agnos_init {
 }
 
 function launch {
+  # Apply opendbc patches (Kia Sportage Non-SCC support)
+  [ -x "$DIR/apply_patches.sh" ] && "$DIR/apply_patches.sh"
+
   # Remove orphaned git lock if it exists on boot
   [ -f "$DIR/.git/index.lock" ] && rm -f $DIR/.git/index.lock
 
