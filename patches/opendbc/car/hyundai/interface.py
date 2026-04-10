@@ -194,6 +194,11 @@ class CarInterface(CarInterfaceBase):
       stock_cp.openpilotLongitudinalControl = False
       stock_cp.pcmCruise = True
       ret.safetyParam |= HyundaiSafetyFlagsSP.NON_SCC
+      # CAN-FD Non-SCC: clear CANFD_CAMERA_SCC flag incorrectly set by _get_params (no SCC at all)
+      if stock_cp.flags & HyundaiFlags.CANFD:
+        stock_cp.flags &= ~HyundaiFlags.CANFD_CAMERA_SCC.value
+        stock_cp.safetyConfigs[-1].safetyParam &= ~HyundaiSafetyFlags.CAMERA_SCC.value
+        stock_cp.radarUnavailable = True
 
     # untested non-SCC platforms, need user validations
     if stock_cp.carFingerprint in (CAR.HYUNDAI_BAYON_1ST_GEN_NON_SCC, CAR.KIA_FORTE_2021_NON_SCC,
