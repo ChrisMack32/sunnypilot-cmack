@@ -9,6 +9,7 @@ from openpilot.cereal import log, custom
 
 from opendbc.car import structs
 from opendbc.car.hyundai.values import HyundaiFlags
+from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 from openpilot.common.params import Params
 from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, read_steering_mode_param, MADS_NO_ACC_MAIN_BUTTON
 from openpilot.sunnypilot.mads.state import StateMachine, GEARS_ALLOW_PAUSED_SILENT
@@ -51,14 +52,21 @@ class ModularAssistiveDrivingSystem:
     if self.CP.brand in MADS_NO_ACC_MAIN_BUTTON:
       self.no_main_cruise = True
 
+    # Hyundai/Kia/Genesis non-SCC (conventional cruise) cars: cruise main is only a speed limiter switch.
+    # It must never engage or disengage lateral. The safety side (opendbc hyundai_canfd.h) ignores cruise main
+    # on these cars as well, so both always agree and controlsMismatchLateral cannot be triggered by cruise main.
+    self.non_scc_main_decoupled = self.CP.brand == "hyundai" and bool(self.CP_SP.flags & HyundaiFlagsSP.NON_SCC)
+    if self.non_scc_main_decoupled:
+      self.no_main_cruise = True
+
     # read params on init
     self.enabled_toggle = self.params.get_bool("Mads")
-    self.main_enabled_toggle = self.params.get_bool("MadsMainCruiseAllowed")
+    self.main_enabled_toggle = self.params.get_bool("MadsMainCruiseAllowed") and not self.non_scc_main_decoupled
     self.steering_mode_on_brake = read_steering_mode_param(self.CP, self.CP_SP, self.params)
     self.unified_engagement_mode = self.params.get_bool("MadsUnifiedEngagementMode")
 
   def read_params(self):
-    self.main_enabled_toggle = self.params.get_bool("MadsMainCruiseAllowed")
+    self.main_enabled_toggle = self.params.get_bool("MadsMainCruiseAllowed") and not self.non_scc_main_decoupled
     self.unified_engagement_mode = self.params.get_bool("MadsUnifiedEngagementMode")
 
   def pedal_pressed_non_gas_pressed(self, CS: structs.CarState) -> bool:
