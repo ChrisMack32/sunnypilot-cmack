@@ -9,7 +9,7 @@ import numpy as np
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, view_frame_from_device_frame
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.common.transformations.orientation import rot_from_euler
-from openpilot.sunnypilot.modeld_v2.camera_offset_helper import CameraOffsetHelper
+from openpilot.sunnypilot.modeld_v2.camera_offset_helper import CameraOffsetHelper, get_platform_camera_offset, MAX_CAMERA_OFFSET
 from openpilot.common.test import OpenpilotTestCase
 
 
@@ -125,3 +125,60 @@ class TestCameraOffset(OpenpilotTestCase):
     expected_v_horizon = intrinsics_main[1, 2] - intrinsics_main[1, 1] * np.tan(pitch)
     np.testing.assert_almost_equal(shear[0, 1], self.camera_offset.actual_camera_offset / height, decimal=4)
     np.testing.assert_almost_equal(shear[0, 2], -self.camera_offset.actual_camera_offset / height * expected_v_horizon, decimal=4)
+
+  def test_platform_baseline(self):
+    assert get_platform_camera_offset("KIA_SPORTAGE_5TH_GEN_NON_SCC") == -0.10
+    assert get_platform_camera_offset("TOYOTA_RAV4_TSS2") == 0.0
+    assert get_platform_camera_offset(None) == 0.0
+
+    helper = CameraOffsetHelper(get_platform_camera_offset("KIA_SPORTAGE_5TH_GEN_NON_SCC"))
+    helper.set_offset(0.0)  # param stored as "0.0" on device -> baseline alone
+    assert helper.target_offset == -0.10
+    helper.set_offset(0.03)  # user param is additive on top of the baseline
+    np.testing.assert_almost_equal(helper.target_offset, -0.07)
+    helper.set_offset(-MAX_CAMERA_OFFSET)  # never beyond the settings' range
+    assert helper.target_offset == -MAX_CAMERA_OFFSET
+    helper.set_offset(MAX_CAMERA_OFFSET)
+    np.testing.assert_almost_equal(helper.target_offset, MAX_CAMERA_OFFSET - 0.10)
+
+  def test_negative_offset_moves_car_right(self):
+    """Trace the sheared warp back to the road: where does a point the model sees at lateral y_m really sit?
+
+    Model/calib frame: x forward, y RIGHT (+y right, -y left), z down. The warp maps a model pixel to the camera pixel
+    it samples. For a ground point the model believes is at (d, y_m), the point it really sees is at (d, y_m + offset).
+    The model steers to put the perceived lane center at y_m = 0, so the real lane center ends up at y = offset in the
+    car's frame: offset < 0 -> lane center is LEFT of the car -> the car sits RIGHT of lane center.
+    """
+    height = 1.2
+    helper = CameraOffsetHelper(get_platform_camera_offset("KIA_SPORTAGE_5TH_GEN_NON_SCC"))
+    helper.set_offset(0.0)
+    for pitch in (0.0, np.radians(-3.0)):
+      rpy = np.array([0.0, pitch, 0.0], dtype=np.float32)
+      sm = MockStruct(
+        deviceState=MockStruct(deviceType='mici'),
+        narrowRoadCameraState=MockStruct(sensor='os04c10'),
+        extrinsicsCalibration=MockStruct(rpyCalib=rpy.tolist(), height=[height])
+      )
+      intrinsics = self.dc.narrow_road.intrinsics
+      transform = get_warp_matrix(rpy, intrinsics, False).astype(np.float32)
+      for _ in range(200):  # settle the low-pass filter
+        shifted, _ = helper.update(transform, transform, sm, False)
+      np.testing.assert_almost_equal(helper.actual_camera_offset, -0.10, decimal=6)
+
+      camera_from_calib = intrinsics @ view_frame_from_device_frame @ rot_from_euler(rpy)
+      ground_to_pixel = camera_from_calib  # calib-frame point -> camera pixel (homogeneous)
+
+      for d in (10.0, 20.0, 40.0, 80.0):
+        for y_m in (-1.85, 0.0, 1.85):
+          # model pixel where the model believes ground point (d, y_m, height) is
+          believed = np.linalg.inv(transform) @ ground_to_pixel @ np.array([d, y_m, height])
+          sampled = shifted @ believed  # camera pixel actually sampled for it (with the shear)
+          ray = np.linalg.inv(camera_from_calib) @ sampled  # back to calib frame, up to scale
+          real = ray * (height / ray[2])  # intersect with road plane z = height
+          assert abs(real[1] - (y_m + helper.actual_camera_offset)) < 1e-3, (d, y_m, real[1])
+          assert abs(real[0] - d) < 1e-2 * d
+
+      # perceived lane center (y_m = 0) is really at y = -0.10 (left of the car) -> car is right of lane center
+      believed = np.linalg.inv(transform) @ ground_to_pixel @ np.array([20.0, 0.0, height])
+      ray = np.linalg.inv(camera_from_calib) @ (shifted @ believed)
+      assert (ray * (height / ray[2]))[1] < 0
